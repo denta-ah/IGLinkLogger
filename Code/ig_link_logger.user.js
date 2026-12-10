@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IG Link Logger (Excel)
 // @namespace    ig-link-logger
-// @version      1.7
+// @version      1.8
 // @description  Gulir postingan Instagram otomatis (tombol next), catat link + tanggal yang masuk rentang, simpan ke Excel
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
@@ -22,7 +22,7 @@
   'use strict';
   if (window.top !== window.self) return;
 
-  const VERSION = '1.7';
+  const VERSION = '1.8';
 
   function fatal(e) {
     console.error('[IG Link Logger] gagal start:', e);
@@ -59,8 +59,6 @@
     };
 
     // Fallback: baca tanggal dari TEKS (dipakai bila atribut datetime tidak ada)
-    //   "January 21, 2023" -> tanggal penuh | "April 25" -> tahun ini (atau tahun lalu bila hasilnya di masa depan)
-    //   "6 days ago" -> hari ini dikurangi 6 hari (minggu/bulan/tahun bersifat perkiraan)
     function parseTextDate(raw) {
       if (!raw) return null;
       const s = String(raw).toLowerCase().replace(/\s+/g, ' ').trim();
@@ -110,12 +108,16 @@
     const persist = () => store.save({ rows, cfg });
 
     const seen = new Set();
-    const order = [];                 // urutan postingan yang sudah dicek (untuk mendeteksi mundur/berulang)
+    const order = [];                 // urutan postingan yang sudah dicek
     const idxOf = new Map();
-    const seenCodes = new Set();      // kode postingan (tanpa jenis /p/ atau /reel/) untuk dicocokkan dengan thumbnail grid
+    const seenCodes = new Set();      // kode postingan (tanpa /p/ atau /reel/) untuk dicocokkan dengan thumbnail grid
+    const failedCodes = new Set();    // tanggal gagal terbaca -> tidak dibuka ulang terus-menerus dari grid
+    const pinnedCodes = new Set();    // postingan yang disematkan (pinned) di grid
+    let frontierY = null;             // posisi baris grid teratas yang belum pasti sudah dicek semua (px dari atas halaman)
     const codeOf = u => { const m = String(u).match(/\/(?:p|reel|reels|tv)\/([^/?#]+)/); return m ? m[1] : null; };
     const markSeen = url => { seen.add(url); seenCodes.add(codeOf(url)); idxOf.set(url, order.length); order.push(url); };
-    const clearSeen = () => { seen.clear(); seenCodes.clear(); order.length = 0; idxOf.clear(); };
+    const clearSeen = () => { seen.clear(); seenCodes.clear(); failedCodes.clear(); order.length = 0; idxOf.clear(); frontierY = null; };
+    const isChecked = c => seenCodes.has(c) || failedCodes.has(c) || rows.some(r => codeOf(r.url) === c);
     let running = false, stopFlag = false, olderStreak = 0, failStreak = 0, looseMode = false;
     let seenStreak = 0, lastNewAt = 0, useLoose = false, prevIdx = -1, repeatBack = 0, recoverFails = 0, newSinceRecover = true;
     let lastPhotoKey = '', photoChain = Promise.resolve(), photoPending = 0, photoOk = 0, photoFail = 0;
@@ -190,7 +192,7 @@
       return p;
     }
 
-    // tombol next milik postingan (panah di luar kotak postingan, nomor 1) vs tombol next carousel foto (di dalam kotak, nomor lain)
+    // tombol next milik postingan (panah di luar kotak postingan) vs tombol next carousel foto (di dalam kotak)
     function findNext(loose) {
       const sel = '[aria-label="Next" i],[aria-label="Berikutnya" i],[aria-label="Selanjutnya" i]';
       const els = [...new Set([...document.querySelectorAll(sel)].map(el => el.closest('button,[role="button"]') || el))];
@@ -202,8 +204,8 @@
       const media = [...sc.querySelectorAll('img,video')].map(m => m.getBoundingClientRect()).filter(r => r.width >= 200 && r.height >= 200);
       const cx = c => c.r.left + c.r.width / 2, cy = c => c.r.top + c.r.height / 2;
       const onMedia = c => media.some(m => cx(c) >= m.left && cx(c) <= m.right && cy(c) >= m.top && cy(c) <= m.bottom);
-      let pool = cands.filter(c => !onMedia(c) && ar && ar.width > 0 && cx(c) > ar.right);   // tahap 1: di luar kotak postingan
-      if (!pool.length && loose) pool = cands.filter(c => !onMedia(c));                       // tahap 2: cadangan (hanya bila diizinkan)
+      let pool = cands.filter(c => !onMedia(c) && ar && ar.width > 0 && cx(c) > ar.right);
+      if (!pool.length && loose) pool = cands.filter(c => !onMedia(c));
       if (!pool.length) return null;
       pool.sort((a, b) => b.r.left - a.r.left);
       return pool[0].el;
@@ -218,10 +220,9 @@
       if (!cands.length) return null;
       const maxA = Math.max(...cands.map(c => c.r.width * c.r.height));
       const top = cands.filter(c => c.r.width * c.r.height >= maxA * 0.9);
-      top.sort((a, b) => a.r.left - b.r.left);          // carousel: slide pertama (paling kiri)
+      top.sort((a, b) => a.r.left - b.r.left);
       return top[0].el;
     }
-    // ambil URL resolusi terbesar dari srcset (kalau ada)
     function bestSrc(img) {
       let best = img.currentSrc || img.src, bw = 0;
       (img.getAttribute('srcset') || '').split(',').forEach(part => {
@@ -237,7 +238,7 @@
         if (img) {
           const url = bestSrc(img);
           const key = url.split('?')[0];
-          if (url && key !== lastPhotoKey) return { url, key };   // key sama = masih foto postingan sebelumnya
+          if (url && key !== lastPhotoKey) return { url, key };
         }
         await sleep(100);
       }
@@ -268,7 +269,6 @@
       const m = url.match(/\.(jpe?g|png|webp|gif)(?:\?|$)/i);
       return m ? m[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
     }
-    // antrean unduhan di latar belakang, supaya pengguliran tidak menunggu unduhan
     function queuePhoto(base, url) {
       photoPending++;
       photoChain = photoChain.then(async () => {
@@ -284,10 +284,9 @@
       });
     }
 
-    // pindah ke postingan berikutnya: sabar menunggu tombol next (Instagram kadang memuat postingan baru), tidak mengklik tombol carousel
     async function goNext(prev) {
       const t0 = Date.now();
-      const wnext = cfg.nextWait * 1000;            // lama menunggu tombol Next muncul / URL berubah setelah klik
+      const wnext = cfg.nextWait * 1000;
       let attempts = 0, announced = false;
       while (!stopFlag) {
         const btn = findNext(useLoose);
@@ -301,7 +300,7 @@
           continue;
         }
         if (Date.now() - t0 > wnext) {
-          const b2 = useLoose ? null : findNext(true);        // upaya terakhir dengan kriteria longgar
+          const b2 = useLoose ? null : findNext(true);
           if (b2) {
             b2.click();
             if (await waitPathChange(prev, wnext)) { useLoose = true; log('i: tombol next dikenali mode longgar'); return 'ok'; }
@@ -482,7 +481,7 @@
         h('label', { title: 'Lama menunggu tombol Next muncul / berpindah sebelum dianggap macet' }, 'Tunggu tombol Next (detik)', h('input', { type: 'number', id: 'nw', min: '0.5', step: '0.5' })),
         h('label', { title: '0 = nonaktif' }, 'Stop jika lewat rentang', h('input', { type: 'number', id: 'sa', min: '0', step: '1' })),
         h('label', null, 'Simpan foto postingan', h('input', { type: 'checkbox', id: 'sp' })),
-        h('label', { title: 'Saat daftar habis/berulang: tutup popup, scroll grid profil, buka postingan baru' }, 'Auto muat dari grid', h('input', { type: 'checkbox', id: 'ag' })),
+        h('label', { title: 'Saat daftar habis/berulang: tutup popup, sapu grid profil baris demi baris, buka postingan yang belum dicek' }, 'Auto muat dari grid', h('input', { type: 'checkbox', id: 'ag' })),
         h('div', { class: 'row' }, h('button', { class: 'g', id: 'bs', text: '▶ Start' }), h('button', { class: 'r', id: 'bt', text: '■ Stop' }), h('button', { id: 'bl', text: '⏭ Lanjut' })),
         h('div', { class: 'row' }, h('button', { class: 'n', id: 'bx', text: '💾 Excel' }), h('button', { class: 'n', id: 'bc', text: '🔍 Tes' }), h('button', { class: 'n', id: 'br', text: '🗑 Reset' })),
         h('div', { class: 'st', id: 'st', text: 'Siap.' }),
@@ -493,7 +492,6 @@
     ['click', 'dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'keydown', 'keyup', 'keypress', 'focusin']
       .forEach(ev => host.addEventListener(ev, e => e.stopPropagation()));
     document.body.appendChild(host);
-    // jaga-jaga bila Instagram membuang elemen asing dari body
     setInterval(() => { if (!host.isConnected && document.body) document.body.appendChild(host); }, 2000);
 
     const logs = [];
@@ -527,7 +525,6 @@
       return null;
     }
 
-    // geser panel & minimize
     let drag = null;
     $('hd').addEventListener('mousedown', e => {
       if (e.target.id === 'mn') return;
@@ -547,34 +544,62 @@
       bd.style.display = hide ? 'none' : 'flex'; $('mn').textContent = hide ? '+' : '–';
     });
 
-    /* =====================  LOOP UTAMA  ===================== */
-    // --- muat postingan baru lewat grid profil (Next di dalam popup tidak selalu memuat lebih banyak) ---
+    /* =====================  GRID PROFIL  ===================== */
     async function waitUntil(fn, ms) {
       const t0 = Date.now();
       while (Date.now() - t0 < ms) {
         if (stopFlag) return false;
         if (fn()) return true;
-        await sleep(100);
+        await sleep(150);
       }
       return false;
     }
+    // thumbnail grid yang sedang dirender, diurutkan sesuai posisi (baris lalu kolom)
+    // y = posisi absolut dari atas halaman, jadi tetap konsisten walau halaman digulir
     function gridItems() {
-      const out = [], dup = new Set();
+      const out = [], dup = new Set(), sy = window.scrollY;
       document.querySelectorAll('a[href*="/p/"],a[href*="/reel/"],a[href*="/reels/"],a[href*="/tv/"]').forEach(a => {
         if (a.closest('div[role="dialog"]') || !a.querySelector('img,video')) return;
         const c = codeOf(a.getAttribute('href') || '');
         if (!c || dup.has(c)) return;
-        dup.add(c); out.push({ a, code: c });
+        const r = a.getBoundingClientRect();
+        if (r.width < 20 || r.height < 20) return;
+        dup.add(c);
+        if (a.querySelector('svg[aria-label*="pin" i],svg[aria-label*="sematkan" i]')) pinnedCodes.add(c);
+        out.push({ a, code: c, y: Math.round(r.top + sy), x: Math.round(r.left) });
       });
+      out.sort((p, q) => (Math.abs(p.y - q.y) > 10 ? p.y - q.y : p.x - q.x));
       return out;
     }
-    // thumbnail pertama yang belum dicek setelah thumbnail terakhir yang sudah dicek
-    function pickFromGrid() {
-      const items = gridItems();
-      let maxSeen = -1;
-      items.forEach((it, i) => { if (seenCodes.has(it.code)) maxSeen = i; });
-      return { items, cand: items.slice(maxSeen + 1).find(it => !seenCodes.has(it.code)) || null };
+    const loadingVisible = () => [...document.querySelectorAll('[role="progressbar"],svg[aria-label*="Loading" i],svg[aria-label*="Memuat" i]')]
+      .some(el => !el.closest('div[role="dialog"]') && el.getBoundingClientRect().height > 0);
+
+    // titik awal penyapuan grid = posisi thumbnail postingan pertama yang dicek
+    // (postingan di atasnya lebih baru dari titik mulai, jadi tidak perlu dibuka)
+    function initFrontier(items) {
+      if (frontierY !== null) return;
+      const first = order.length ? codeOf(order[0]) : null;
+      const f = items.find(it => it.code === first);
+      if (f) { frontierY = f.y; return; }
+      const s = items.filter(it => seenCodes.has(it.code));
+      frontierY = s.length ? Math.min(...s.map(it => it.y)) : window.scrollY;
     }
+
+    // scroll ke bawah sampai Instagram menambah baris baru; sabar bila masih ada indikator loading
+    async function loadMore(lastY) {
+      const grown = () => gridItems().some(it => it.y > lastY + 10);
+      const t0 = Date.now();
+      for (let i = 1; !stopFlag; i++) {
+        setStatus(`Menunggu Instagram memuat postingan… (${i})`);
+        window.scrollBy(0, -700); await sleep(400);
+        window.scrollTo(0, document.documentElement.scrollHeight);
+        if (await waitUntil(grown, 8000)) return true;
+        const limit = loadingVisible() ? 120000 : 45000;
+        if (Date.now() - t0 > limit) return false;
+      }
+      return false;
+    }
+
     async function closeModal() {
       const gone = () => !canonicalUrl();
       for (let i = 0; i < 3 && canonicalUrl(); i++) {
@@ -585,85 +610,101 @@
         if (xs.length) xs[0].click();
         else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
         if (await waitUntil(gone, 3000)) return true;
-        if (i === 1) history.back();                          // cadangan terakhir
+        if (i === 1) history.back();
       }
       return !canonicalUrl();
     }
-    // 'ok' = postingan baru terbuka | 'none' = grid sudah habis | 'fail' = gagal | 'stop'
+
+    // Sapu grid baris demi baris mulai dari frontierY; buka thumbnail PERTAMA yang belum dicek.
+    // Baris yang sudah lewat hanya ditandai "beres" bila semua thumbnail-nya sudah dicek, jadi tidak ada yang terlewat.
+    // 'ok' = postingan baru terbuka | 'none' = benar-benar akhir profil | 'fail' = gagal | 'stop'
     async function recoverFromGrid() {
-      const grewPast = n => () => gridItems().length > n;
-      const opened = c => () => codeOf(location.pathname) === c;
-      setStatus('Memuat postingan baru dari grid…');
+      setStatus('Mencari postingan yang belum dicek di grid…');
       if (!(await closeModal())) return stopFlag ? 'stop' : 'fail';
-      await sleep(600);
-      for (let tries = 0; !stopFlag && tries < 6; tries++) {
-        const { items, cand } = pickFromGrid();
+      await sleep(800);
+      initFrontier(gridItems());
+      while (!stopFlag) {
+        window.scrollTo(0, Math.max(0, frontierY - 150));
+        await sleep(600);
+        let items = gridItems().filter(it => it.y >= frontierY - 10);
+        if (!items.length) { await sleep(1000); items = gridItems().filter(it => it.y >= frontierY - 10); }
+        const cand = items.find(it => !isChecked(it.code));
         if (cand) {
+          frontierY = cand.y;
           cand.a.scrollIntoView({ block: 'center' });
           await sleep(300);
           cand.a.click();
-          if (await waitUntil(opened(cand.code), 8000)) { log(`↻ lanjut dari grid: ${cand.code}`); return 'ok'; }
+          if (await waitUntil(() => codeOf(location.pathname) === cand.code, 8000)) { log(`↻ buka dari grid: ${cand.code}`); return 'ok'; }
           return stopFlag ? 'stop' : 'fail';
         }
-        // semua thumbnail yang termuat sudah dicek -> scroll ke bawah agar Instagram memuat lebih banyak
-        setStatus(`Scroll grid… (${tries + 1}/6)`);
-        const before = items.length;
-        if (items.length) items[items.length - 1].a.scrollIntoView({ block: 'end' });
-        window.scrollTo(0, document.documentElement.scrollHeight);
-        let grew = await waitUntil(grewPast(before), 6000);
-        if (!grew) {
-          window.scrollBy(0, -400); await sleep(300);
-          window.scrollTo(0, document.documentElement.scrollHeight);
-          grew = await waitUntil(grewPast(before), 4000);
-        }
-        if (!grew) return stopFlag ? 'stop' : 'none';
+        const lastY = items.length ? items[items.length - 1].y : frontierY;
+        if (lastY > frontierY + 10) { frontierY = lastY; setStatus('Menyapu grid…'); continue; }
+        // tidak ada baris lagi di bawah -> minta Instagram memuat lebih banyak
+        const before = gridItems().length;
+        if (!(await loadMore(lastY))) return stopFlag ? 'stop' : 'none';
         log(`↻ grid bertambah: ${before} → ${gridItems().length}`);
       }
-      return stopFlag ? 'stop' : 'none';
+      return 'stop';
     }
 
+    /* =====================  LOOP UTAMA  ===================== */
     async function run() {
       if (running) return;
       if (!canonicalUrl()) { setStatus('Buka dulu sebuah postingan (URL /p/...).'); return; }
       running = true; stopFlag = false; seenStreak = 0; prevIdx = -1; repeatBack = 0; lastNewAt = Date.now(); updateUI();
       let endMsg = 'Dihentikan.';
       recoverFails = 0; newSinceRecover = true;
-      // true = lanjutkan loop dari postingan baru di grid; false = berhenti (endMsg sudah diisi bila perlu)
+      gridItems();                                   // catat postingan yang disematkan (pinned) dari grid di belakang popup
       const recover = async reason => {
         if (!cfg.autoGrid || stopFlag) return false;
         if (!newSinceRecover) recoverFails++; else recoverFails = 0;
-        if (recoverFails >= 2) { endMsg = 'Selesai: tidak ada postingan baru lagi dari grid.'; return false; }
+        if (recoverFails >= 3) { endMsg = 'Selesai: tidak ada postingan baru lagi dari grid.'; return false; }
         newSinceRecover = false;
         log('↻ ' + reason);
-        lastNewAt = Date.now();
-        const r = await recoverFromGrid();
-        lastNewAt = Date.now();
-        if (r === 'ok') { seenStreak = 0; repeatBack = 0; prevIdx = -1; return true; }
-        if (r === 'none') { endMsg = 'Selesai: tidak ada postingan baru lagi di grid (akhir profil).'; }
-        else if (r === 'fail') { endMsg = 'Berhenti: gagal menutup/membuka postingan dari grid. Data yang sudah tercatat tetap ada, klik Excel untuk menyimpan.'; }
+        for (let attempt = 1; attempt <= 3 && !stopFlag; attempt++) {
+          lastNewAt = Date.now();
+          const r = await recoverFromGrid();
+          lastNewAt = Date.now();
+          if (r === 'ok') { seenStreak = 0; repeatBack = 0; prevIdx = -1; return true; }
+          if (r === 'none') { endMsg = 'Selesai: semua postingan di grid sudah dicek (akhir profil).'; return false; }
+          if (r === 'stop') return false;
+          log(`✗ gagal buka dari grid, coba lagi (${attempt}/3)`);
+          await sleep(2000);
+        }
+        if (!stopFlag) endMsg = 'Berhenti: gagal menutup/membuka postingan dari grid 3x. Data tetap ada, klik Excel untuk menyimpan.';
         return false;
       };
       try {
         while (!stopFlag) {
           const url = canonicalUrl();
-          if (!url) { endMsg = 'Halaman bukan postingan lagi (modal tertutup?).'; break; }
-          if (Date.now() - lastNewAt > 90000) { endMsg = 'Berhenti: 90 detik tanpa postingan baru yang dicek.'; break; }
+          if (!url) {
+            if (await recover('popup tertutup, lanjut dari grid')) continue;
+            if (endMsg === 'Dihentikan.') endMsg = 'Halaman bukan postingan lagi (modal tertutup?).';
+            break;
+          }
+          if (Date.now() - lastNewAt > 90000) {
+            if (await recover('90 detik tanpa postingan baru, cari dari grid')) continue;
+            if (endMsg === 'Dihentikan.') endMsg = 'Berhenti: 90 detik tanpa postingan baru yang dicek.';
+            break;
+          }
 
           let skipFast = false;
           if (seen.has(url)) {
             seenStreak++; skipFast = true;
             const ix = idxOf.get(url);
-            const back = prevIdx >= 0 && ix < prevIdx;               // kembali ke postingan yang lebih awal dari yang barusan
+            const back = prevIdx >= 0 && ix < prevIdx;
             if (back) repeatBack++;
             if (seenStreak === 1 || seenStreak % 10 === 0 || back) {
               log(`⟳ ke-${ix + 1} dari ${order.length} sudah dicek${back ? ' (MUNDUR dari ke-' + (prevIdx + 1) + ')' : ''}, berturut: ${seenStreak}`);
             }
             prevIdx = ix;
-            // maju berurutan = hanya "mengejar" posisi lama (wajar). Mundur lalu masih terus berulang = daftar mengulang / terbalik.
+            // dengan grid aktif: langsung lompat ke thumbnail berikutnya yang belum dicek (lebih cepat & tidak ada yang terlewat)
+            if (cfg.autoGrid && (seenStreak >= 2 || back)) {
+              if (await recover('sudah dicek, lompat ke yang belum dicek lewat grid')) continue;
+              break;
+            }
             if (repeatBack >= 3 || (repeatBack >= 1 && seenStreak >= 3) || seenStreak > order.length + 5) {
-              const repMsg = `Berhenti: urutan postingan berulang (kembali ke postingan ke-${ix + 1} dari ${order.length} yang sudah dicek). Kemungkinan akhir daftar atau Instagram memuat ulang daftar.`;
-              if (await recover('daftar berulang, muat dari grid')) continue;
-              if (endMsg === 'Dihentikan.' && !stopFlag) endMsg = repMsg;
+              endMsg = `Berhenti: urutan postingan berulang (kembali ke postingan ke-${ix + 1} dari ${order.length} yang sudah dicek).`;
               break;
             }
           } else {
@@ -673,13 +714,18 @@
             if (stopFlag) break;
             if (!info) {
               failStreak++;
+              failedCodes.add(codeOf(url));
               log(`✗ tanggal tidak terbaca: ${url.slice(-14)}`);
               if (failStreak >= 5) { endMsg = 'Berhenti: tanggal gagal terbaca 5x berturut-turut.'; break; }
             } else {
               failStreak = 0; markSeen(url); prevIdx = order.length - 1; repeatBack = 0; newSinceRecover = true; lastNewAt = Date.now();
               if (info.day < cfg.start) {
-                olderStreak++;
-                log(`↓ ${fmt(info.day)} sebelum rentang (${olderStreak}/${cfg.stopAfter || '∞'})`);
+                if (pinnedCodes.has(codeOf(url))) {
+                  log(`↓ ${fmt(info.day)} postingan disematkan, diabaikan`);
+                } else {
+                  olderStreak++;
+                  log(`↓ ${fmt(info.day)} sebelum rentang (${olderStreak}/${cfg.stopAfter || '∞'})`);
+                }
               } else {
                 olderStreak = 0;
                 if (info.day > cfg.end) {
@@ -691,7 +737,7 @@
                     const g = await grabImage();
                     if (stopFlag) break;
                     if (g) {
-                      const n = rows.filter(r => r.day === info.day).length;      // tanggal kembar -> _2, _3, dst
+                      const n = rows.filter(r => r.day === info.day).length;
                       queuePhoto(fmt(info.day).replace(/\//g, '-') + (n > 1 ? '_' + n : ''), g.url);
                     } else log('✗ foto tidak ditemukan (video?)');
                   }
@@ -706,13 +752,12 @@
           }
 
           const prev = location.pathname;
-          // simpan kunci foto postingan yang akan ditinggalkan: dipakai untuk mendeteksi foto lama yang belum diganti
           const cur = cfg.savePhoto ? findPostImage() : null;
           if (cur) lastPhotoKey = bestSrc(cur).split('?')[0];
           const nav = await goNext(prev);
           if (stopFlag || nav === 'stop') break;
           if (nav === 'end') {
-            if (await recover('Next tidak bergerak, muat dari grid')) continue;
+            if (await recover('Next tidak bergerak, lanjut dari grid')) continue;
             if (endMsg === 'Dihentikan.' && !stopFlag) endMsg = 'Selesai: tombol next tidak muncul / tidak ada postingan berikutnya.';
             break;
           }
@@ -728,7 +773,6 @@
       if (rows.length) log(`Data siap: klik 💾 Excel untuk menyimpan (${rows.length} baris).`);
     }
 
-    // diagnosa cepat: cek apakah kode, tanggal, dan tombol next terdeteksi (tanpa menggulir)
     function selfTest() {
       const code = shortcode();
       if (!code) { log('Tes: ini bukan halaman postingan (/p/...).'); return; }
@@ -743,6 +787,8 @@
       else log('next: TIDAK ketemu');
       const im = findPostImage();
       log(im ? `foto: ketemu (${im.naturalWidth}x${im.naturalHeight}, unduh ${bestSrc(im).length > 0 ? 'siap' : '?'})` : 'foto: TIDAK ketemu');
+      const g = gridItems();
+      log(`grid: ${g.length} thumbnail termuat${pinnedCodes.size ? ', disematkan: ' + pinnedCodes.size : ''}`);
     }
 
     /* =====================  TOMBOL  ===================== */
