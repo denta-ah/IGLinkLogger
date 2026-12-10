@@ -48,8 +48,11 @@ Cocok, misalnya, untuk merekap postingan lowongan kerja, pengumuman, atau konten
 **Ketahanan**
 - Tidak salah mengklik tombol Next milik carousel foto.
 - Sabar menunggu tombol Next muncul saat Instagram sedang memuat postingan baru.
-- **Auto muat dari grid:** bila Next macet atau daftar berulang, program menutup popup, men-scroll grid profil, lalu membuka postingan baru dan melanjutkan.
-- Mendeteksi urutan postingan yang berulang atau mundur, dan berhenti dengan pesan yang jelas.
+- **Auto muat dari grid:** bila Next macet, daftar berulang, atau popup tertutup sendiri, program menutup popup, **menyapu grid profil baris demi baris**, lalu membuka thumbnail paling atas yang belum dicek. Tidak ada baris yang terlompati.
+- **Sabar menunggu Instagram memuat grid:** terus men-scroll dan menunggu sampai sekitar 45 detik (hingga 2 menit bila indikator loading masih terlihat) sebelum menyimpulkan akhir profil.
+- **Coba ulang otomatis:** bila gagal menutup/membuka postingan dari grid, program mencoba lagi sampai 3 kali, jadi tidak perlu sering menekan **Lanjut**.
+- Postingan yang **disematkan (pinned)** dikenali dan tidak dihitung sebagai "lewat rentang".
+- Mendeteksi urutan postingan yang berulang atau mundur; dengan Auto muat dari grid aktif, program langsung melompat ke postingan yang belum dicek.
 - Data dan pengaturan tersimpan di penyimpanan Tampermonkey, jadi tidak hilang saat halaman di-reload.
 - Panel dapat digeser dan di-minimize, dilengkapi kotak log dan tombol **Tes** untuk diagnosa cepat.
 
@@ -63,8 +66,14 @@ Buka postingan (popup) ──► baca tanggal ──► masuk rentang? ──►
         │                                         ▼
         └──────────── klik Next ◄──────── lewati / hitung "lewat rentang"
 
-Next macet / daftar berulang ──► tutup popup ► scroll grid ► buka postingan baru ► lanjut
+Next macet / daftar berulang / popup tertutup
+        ──► tutup popup ► sapu grid baris demi baris ► buka thumbnail teratas yang belum dicek ► lanjut
+                                     │ grid habis
+                                     ▼
+                  scroll ke bawah & tunggu Instagram memuat baris baru (maks. ±45 dtk, 2 mnt bila loading)
 ```
+
+Penyapuan grid dimulai dari posisi postingan pertama yang Anda buka saat **Start**. Postingan di atasnya (lebih baru) tidak ikut dibuka.
 
 Tanggal dibaca dari atribut `datetime` pada elemen tanggal postingan (paling akurat). Bila atribut itu tidak ada, teks tanggal yang tampil dibaca dan diterjemahkan sendiri.
 
@@ -146,9 +155,9 @@ Selama program berjalan, **biarkan tab Instagram terlihat di layar**. Chrome mem
 | Tunggu tombol Next (detik) | 2 | Lama menunggu tombol Next muncul atau URL berpindah sebelum dianggap macet. Minimal 0,5 |
 | Stop jika lewat rentang | 3 | Berhenti setelah N postingan berturut-turut lebih lama dari tanggal mulai. **0 = nonaktif** |
 | Simpan foto postingan | Aktif | Mengunduh foto postingan yang dicatat |
-| Auto muat dari grid | Aktif | Memuat postingan baru lewat grid profil saat Next macet atau daftar berulang |
+| Auto muat dari grid | Aktif | Menyapu grid profil baris demi baris dan membuka postingan yang belum dicek saat Next macet, daftar berulang, atau popup tertutup. **Sangat disarankan aktif** agar tidak ada postingan terlewat |
 
-> **Tips:** nilai *Stop jika lewat rentang* sengaja 3, bukan 1, karena postingan yang di-pin bisa muncul di atas dengan tanggal lama. Untuk halaman yang urutannya **tidak kronologis** (misalnya hashtag atau explore), set ke **0**.
+> **Tips:** postingan yang disematkan (pinned) sudah dikenali otomatis dan tidak dihitung sebagai "lewat rentang". Nilai bawaan 3 tetap disarankan sebagai pengaman bila ikon pin tidak terdeteksi. Untuk halaman yang urutannya **tidak kronologis** (misalnya hashtag atau explore), set ke **0**.
 
 ---
 
@@ -196,15 +205,16 @@ Nama file: `instagram_links_YYYYMMDD_HHMM.xlsx`, sheet **Links**.
 | Pesan status | Penyebab |
 |---|---|
 | `Selesai: sudah melewati rentang tanggal.` | Sudah N postingan berturut-turut lebih lama dari tanggal mulai |
-| `Selesai: tidak ada postingan baru lagi di grid (akhir profil).` | Grid sudah di-scroll sampai habis dan tidak ada postingan baru |
+| `Selesai: semua postingan di grid sudah dicek (akhir profil).` | Seluruh grid sudah disapu dan Instagram tidak memuat baris baru lagi walau sudah ditunggu |
+| `Selesai: tidak ada postingan baru lagi dari grid.` | Tiga kali berturut-turut membuka dari grid tanpa menemukan postingan baru |
 | `Selesai: tombol next tidak muncul / tidak ada postingan berikutnya.` | Tombol Next tidak ada atau tidak berpindah, dan **Auto muat dari grid dimatikan** |
 | `Berhenti: urutan postingan berulang ...` | Urutan kembali ke postingan lama berulang kali (Auto muat dari grid mati) |
 | `Berhenti: tanggal gagal terbaca 5x berturut-turut.` | Tanggal 5 postingan beruntun tidak terbaca |
-| `Berhenti: 90 detik tanpa postingan baru yang dicek.` | Tidak ada kemajuan selama 90 detik |
-| `Berhenti: gagal menutup/membuka postingan dari grid...` | Auto muat dari grid tidak berhasil menutup popup atau membuka postingan |
-| `Halaman bukan postingan lagi (modal tertutup?).` | Popup tertutup sendiri atau Anda berpindah halaman |
+| `Berhenti: 90 detik tanpa postingan baru yang dicek.` | Tidak ada kemajuan selama 90 detik (dengan Auto muat dari grid aktif, program mencoba lanjut dari grid dulu) |
+| `Berhenti: gagal menutup/membuka postingan dari grid 3x...` | Tiga kali percobaan menutup popup atau membuka postingan dari grid gagal |
+| `Halaman bukan postingan lagi (modal tertutup?).` | Popup tertutup dan Auto muat dari grid mati, atau Anda berpindah halaman |
 
-Saat berhenti, data **tidak hilang**. Klik **💾 Excel** untuk menyimpannya.
+Saat berhenti, data **tidak hilang**. Klik **💾 Excel** untuk menyimpannya, atau buka postingan lalu klik **⏭ Lanjut**.
 
 ---
 
@@ -225,7 +235,7 @@ Saat Tampermonkey meminta izin koneksi ke `cdninstagram.com` (hanya terjadi bila
 - **Reload** tab Instagram setelah memasang atau mengubah script. Userscript hanya aktif saat halaman dimuat.
 - Bila reload dilakukan saat berada di alamat `/p/...`, Instagram menampilkan halaman postingan penuh tanpa tombol panah. Reload dari halaman profil, lalu klik postingan.
 - Pastikan **Allow User Scripts** aktif (lihat [Instalasi](#instalasi), langkah 2) dan script dalam keadaan *Enabled*.
-- Buka Console (`F12`): bila berhasil, muncul `[IG Link Logger] v1.7 aktif`. Bila muncul banner merah *"IG Link Logger error"*, catat pesannya dan laporkan.
+- Buka Console (`F12`): bila berhasil, muncul `[IG Link Logger] v1.8 aktif`. Bila muncul banner merah *"IG Link Logger error"*, catat pesannya dan laporkan.
 
 **Tombol 🔍 Tes menunjukkan `next: TIDAK ketemu`**
 - Pastikan postingan dibuka sebagai popup dari grid profil (bukan halaman postingan penuh).
@@ -240,6 +250,14 @@ Saat Tampermonkey meminta izin koneksi ke `cdninstagram.com` (hanya terjadi bila
 
 **Jumlah "Dicek" tidak bertambah**
 - Lihat log. Baris `⟳ ke-N dari M sudah dicek` menunjukkan program sedang melewati postingan yang sudah pernah dicek (misalnya setelah Anda mundur manual lalu menekan Lanjut). Program akan terus maju sampai menemukan postingan baru.
+
+**Ada postingan yang terlewat / program berhenti dengan pesan "akhir profil" padahal belum habis**
+- Pastikan memakai versi **1.8** atau lebih baru (cek judul panel). Versi sebelumnya bisa melompati baris grid dan terlalu cepat menyimpulkan akhir profil saat Instagram lambat memuat.
+- Pastikan **Auto muat dari grid** aktif dan postingan dibuka dari **grid profil** (bukan dari link langsung).
+- Bila masih terjadi, klik **🔍 Tes** di dekat bagian yang terlewat dan kirim isi log (baris `grid: N thumbnail termuat` membantu diagnosa).
+
+**Status "Menunggu Instagram memuat postingan…" lama sekali**
+- Ini normal saat koneksi atau Instagram lambat. Program menunggu sampai sekitar 45 detik (2 menit bila ikon loading terlihat) sebelum menyimpulkan akhir profil.
 
 **Proses terasa macet pada status "Jeda..."**
 - Biarkan jendela Instagram terlihat penuh. Chrome memperlambat timer pada tab yang tertutup jendela lain atau di latar belakang.
@@ -256,6 +274,8 @@ Saat Tampermonkey meminta izin koneksi ke `cdninstagram.com` (hanya terjadi bila
 - Perkiraan tanggal dari teks relatif (`weeks/months ago`) hanya dipakai bila atribut `datetime` tidak tersedia.
 - Fitur *Stop jika lewat rentang* mengandalkan urutan postingan yang kronologis (terbaru ke terlama).
 - Tab harus tetap aktif dan terlihat selama program berjalan.
+- Penyapuan grid hanya bekerja di halaman yang punya grid thumbnail (profil). Pada halaman tanpa grid, program bergantung pada tombol Next saja.
+- Deteksi postingan yang disematkan (pinned) mengandalkan ikon pin pada thumbnail grid.
 - Daftar postingan yang sudah dicek (`Dicek`) hanya disimpan selama halaman terbuka. Hasil tercatat (link dan tanggal) tetap tersimpan setelah reload.
 
 ---
@@ -281,6 +301,7 @@ Saat Tampermonkey meminta izin koneksi ke `cdninstagram.com` (hanya terjadi bila
 
 | Versi | Perubahan |
 |---|---|
+| **1.8** | Grid disapu baris demi baris sehingga tidak ada postingan terlewat. Lebih sabar menunggu Instagram memuat grid (±45 detik, 2 menit bila loading). Coba ulang otomatis 3x saat gagal membuka dari grid. Popup tertutup atau 90 detik tanpa kemajuan kini dilanjutkan dari grid. Postingan pinned dikenali. Tombol Tes menampilkan jumlah thumbnail grid |
 | **1.7** | Excel tidak lagi tersimpan otomatis (hanya lewat tombol). Waktu tunggu tombol Next dipersingkat dan bisa diatur |
 | **1.6** | Auto muat dari grid: menutup popup, scroll grid, dan membuka postingan baru saat Next macet atau daftar berulang |
 | **1.5** | Pelacakan urutan postingan: membedakan "mengejar posisi lama" dari daftar yang berulang atau mundur |
