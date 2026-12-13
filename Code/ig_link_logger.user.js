@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         IG Link Logger (Excel)
 // @namespace    ig-link-logger
-// @version      1.8
-// @description  Gulir postingan Instagram otomatis (tombol next), catat link + tanggal yang masuk rentang, simpan ke Excel
+// @version      1.9
+// @description  Gulir postingan Instagram otomatis (tombol next), catat link + tanggal yang masuk rentang, simpan ke Excel, backup/import data
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
 // @grant        GM_getValue
@@ -22,7 +22,7 @@
   'use strict';
   if (window.top !== window.self) return;
 
-  const VERSION = '1.8';
+  const VERSION = '1.9';
 
   function fatal(e) {
     console.error('[IG Link Logger] gagal start:', e);
@@ -105,7 +105,9 @@
     const saved = store.load();
     let rows = Array.isArray(saved.rows) ? saved.rows : [];
     const cfg = Object.assign({ start: todayNum() - 30, end: todayNum(), delay: 4, stopAfter: 3, savePhoto: true, autoGrid: true, nextWait: 2 }, saved.cfg || {});
-    const persist = () => store.save({ rows, cfg });
+    // riwayat foto yang sudah diunduh: { kodePost: { day, n, photo } } -> tetap ada walau Start/Reset
+    let hist = saved.hist && typeof saved.hist === 'object' ? saved.hist : null;
+    const persist = () => store.save({ rows, cfg, hist });
 
     const seen = new Set();
     const order = [];                 // urutan postingan yang sudah dicek
@@ -121,6 +123,26 @@
     let running = false, stopFlag = false, olderStreak = 0, failStreak = 0, looseMode = false;
     let seenStreak = 0, lastNewAt = 0, useLoose = false, prevIdx = -1, repeatBack = 0, recoverFails = 0, newSinceRecover = true;
     let lastPhotoKey = '', photoChain = Promise.resolve(), photoPending = 0, photoOk = 0, photoFail = 0;
+
+    if (!hist) {
+      // data dari versi lama: anggap fotonya sudah diunduh bila opsi simpan foto aktif
+      hist = {};
+      const perDay = {};
+      rows.forEach(r => {
+        perDay[r.day] = (perDay[r.day] || 0) + 1;
+        hist[codeOf(r.url)] = { day: r.day, n: perDay[r.day], photo: !!cfg.savePhoto };
+      });
+      persist();
+    }
+
+    // catatan riwayat untuk satu postingan; "n" = nomor urut nama file pada tanggal tsb
+    function histEntry(code, day) {
+      if (!hist[code]) {
+        const used = Object.values(hist).filter(x => x.day === day).map(x => x.n || 0);
+        hist[code] = { day, n: Math.max(0, ...used) + 1, photo: false };
+      }
+      return hist[code];
+    }
 
     /* =====================  BACA HALAMAN IG  ===================== */
     const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -269,13 +291,14 @@
       const m = url.match(/\.(jpe?g|png|webp|gif)(?:\?|$)/i);
       return m ? m[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
     }
-    function queuePhoto(base, url) {
+    function queuePhoto(base, url, entry) {
       photoPending++;
       photoChain = photoChain.then(async () => {
         try {
           const blob = await fetchBlob(url);
           const name = base + '.' + extOf(blob, url);
           download(blob, name);
+          entry.photo = true; persist();
           photoOk++; log('📷 ' + name);
         } catch (e) {
           photoFail++; log(`✗ foto gagal ${base}: ${e.message}`);
@@ -434,6 +457,59 @@
       }
     }
 
+    /* =====================  BACKUP & IMPORT  ===================== */
+    function exportBackup(prefix) {
+      if (!rows.length && !Object.keys(hist).length) { log('Belum ada data untuk di-backup.'); return false; }
+      const data = { app: 'ig-link-logger', format: 1, savedAt: new Date().toISOString(), rows, hist };
+      const name = `${prefix || 'ig_backup'}_${stamp()}.json`;
+      download(new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' }), name);
+      log(`Backup disimpan: ${name}`);
+      return true;
+    }
+
+    // terima: backup JSON, atau Excel/CSV hasil script ini
+    function parseImport(text) {
+      const t = text.replace(/^\uFEFF/, '');
+      let m;
+      if (t.trim().startsWith('{')) {
+        const d = JSON.parse(t);
+        if (d.app !== 'ig-link-logger' || !Array.isArray(d.rows)) throw new Error('bukan file backup IG Link Logger');
+        return { rows: d.rows, hist: d.hist || {} };
+      }
+      const out = [];
+      if (t.startsWith('PK')) {
+        const re = /<c r="B(\d+)"[^>]*><v>(\d+)(?:\.\d+)?<\/v><\/c><c r="C\1"[^>]*><is><t>([^<]+)<\/t>/g;
+        while ((m = re.exec(t))) out.push({ url: m[3].replace(/&amp;/g, '&'), day: +m[2] - 25569 });
+        if (!out.length) throw new Error('Excel tidak terbaca (mungkin sudah disimpan ulang). Pakai file asli dari script atau backup JSON');
+      } else {
+        const re = /^\d+[,;](\d{4}-\d{2}-\d{2})[,;](https?:\/\/\S+)/gm;
+        while ((m = re.exec(t))) out.push({ url: m[2], day: toNum(m[1]) });
+        if (!out.length) throw new Error('format file tidak dikenali');
+      }
+      return { rows: out, hist: null };
+    }
+
+    // gabungkan (tidak menimpa data yang sudah ada, duplikat dilewati)
+    function mergeImport(data) {
+      const have = new Set(rows.map(r => codeOf(r.url)));
+      let added = 0, dup = 0, bad = 0;
+      data.rows.forEach(r => {
+        const code = r && typeof r.url === 'string' && /^https:\/\/(www\.)?instagram\.com\//.test(r.url) ? codeOf(r.url) : null;
+        if (!code || !Number.isInteger(r.day)) { bad++; return; }
+        if (have.has(code)) { dup++; return; }
+        have.add(code); rows.push({ url: r.url, day: r.day }); added++;
+      });
+      if (data.hist) {
+        Object.keys(data.hist).forEach(code => {
+          const x = data.hist[code];
+          if (!x || !Number.isInteger(x.day)) return;
+          if (!hist[code]) hist[code] = { day: x.day, n: x.n || 1, photo: !!x.photo };
+          else if (x.photo) hist[code].photo = true;
+        });
+      }
+      return { added, dup, bad };
+    }
+
     /* =====================  UI (tanpa innerHTML)  ===================== */
     function h(tag, attrs, ...kids) {
       const e = document.createElement(tag);
@@ -484,6 +560,8 @@
         h('label', { title: 'Saat daftar habis/berulang: tutup popup, sapu grid profil baris demi baris, buka postingan yang belum dicek' }, 'Auto muat dari grid', h('input', { type: 'checkbox', id: 'ag' })),
         h('div', { class: 'row' }, h('button', { class: 'g', id: 'bs', text: '▶ Start' }), h('button', { class: 'r', id: 'bt', text: '■ Stop' }), h('button', { id: 'bl', text: '⏭ Lanjut' })),
         h('div', { class: 'row' }, h('button', { class: 'n', id: 'bx', text: '💾 Excel' }), h('button', { class: 'n', id: 'bc', text: '🔍 Tes' }), h('button', { class: 'n', id: 'br', text: '🗑 Reset' })),
+        h('div', { class: 'row' }, h('button', { class: 'n', id: 'be', text: '📤 Backup' }), h('button', { class: 'n', id: 'bi', text: '📥 Import' })),
+        h('input', { type: 'file', id: 'fi', accept: '.json,.xlsx,.csv', style: 'display:none' }),
         h('div', { class: 'st', id: 'st', text: 'Siap.' }),
         h('div', { class: 'ct', id: 'ct' }),
         h('div', { class: 'lg', id: 'lg' }),
@@ -502,9 +580,9 @@
     const setStatus = m => { $('st').textContent = m; };
 
     function updateUI() {
-      $('bs').disabled = running; $('bl').disabled = running; $('bt').disabled = !running; $('br').disabled = running;
+      $('bs').disabled = running; $('bl').disabled = running; $('bt').disabled = !running; $('br').disabled = running; $('bi').disabled = running;
       ['ds', 'de', 'dl', 'nw', 'sa', 'sp', 'ag'].forEach(id => { $(id).disabled = running; });
-      $('ct').textContent = `Tercatat: ${rows.length}  |  Dicek: ${seen.size}  |  Foto: ${photoOk}${photoFail ? ' (gagal ' + photoFail + ')' : ''}`;
+      $('ct').textContent = `Tercatat: ${rows.length}  |  Dicek: ${seen.size}  |  Foto: ${photoOk}${photoFail ? ' (gagal ' + photoFail + ')' : ''}  |  Riwayat foto: ${Object.values(hist).filter(x => x.photo).length}`;
     }
     function fillUI() {
       $('ds').value = toISO(cfg.start); $('de').value = toISO(cfg.end);
@@ -730,16 +808,25 @@
                 olderStreak = 0;
                 if (info.day > cfg.end) {
                   log(`↑ ${fmt(info.day)} setelah rentang, dilewati`);
-                } else if (!rows.some(r => r.url === url)) {
-                  rows.push({ url, day: info.day }); persist();
-                  log(`✓ #${rows.length} ${fmt(info.day)} [${info.src}]`);
+                } else {
+                  const code = codeOf(url);
+                  const isNew = !rows.some(r => codeOf(r.url) === code);
+                  if (isNew) {
+                    rows.push({ url, day: info.day }); persist();
+                    log(`✓ #${rows.length} ${fmt(info.day)} [${info.src}]`);
+                  }
                   if (cfg.savePhoto) {
-                    const g = await grabImage();
-                    if (stopFlag) break;
-                    if (g) {
-                      const n = rows.filter(r => r.day === info.day).length;
-                      queuePhoto(fmt(info.day).replace(/\//g, '-') + (n > 1 ? '_' + n : ''), g.url);
-                    } else log('✗ foto tidak ditemukan (video?)');
+                    const entry = histEntry(code, info.day);
+                    if (entry.photo) {
+                      if (isNew) log('= foto sudah pernah diunduh, dilewati');
+                    } else {
+                      const g = await grabImage();
+                      if (stopFlag) break;
+                      if (g) {
+                        const base = fmt(entry.day).replace(/\//g, '-') + (entry.n > 1 ? '_' + entry.n : '');
+                        queuePhoto(base, g.url, entry);
+                      } else log('✗ foto tidak ditemukan (video?)');
+                    }
                   }
                 }
               }
@@ -794,7 +881,10 @@
     /* =====================  TOMBOL  ===================== */
     $('bs').addEventListener('click', () => {
       const err = readCfg(); if (err) { setStatus(err); return; }
-      if (rows.length && !confirm(`Data lama (${rows.length} link) akan dihapus. Start baru?`)) return;
+      if (rows.length) {
+        if (!confirm(`Daftar lama (${rows.length} link) akan diganti. Backup otomatis akan diunduh dulu. Start baru?`)) return;
+        exportBackup('ig_backup_otomatis');
+      }
       rows = []; clearSeen(); olderStreak = 0; failStreak = 0; persist();
       lastPhotoKey = ''; photoOk = 0; photoFail = 0;
       log(`Start: ${fmt(cfg.start)} s/d ${fmt(cfg.end)}`);
@@ -811,8 +901,36 @@
     $('bc').addEventListener('click', selfTest);
     $('br').addEventListener('click', () => {
       if (running) return;
-      if (!confirm('Hapus semua data yang tercatat?')) return;
-      rows = []; clearSeen(); olderStreak = 0; failStreak = 0; persist(); updateUI(); setStatus('Data direset.');
+      if (!confirm('Hapus semua data yang tercatat? Backup otomatis akan diunduh dulu.')) return;
+      exportBackup('ig_backup_otomatis');
+      rows = []; clearSeen(); olderStreak = 0; failStreak = 0;
+      if (confirm('Hapus juga riwayat foto?\n\nOK = hapus (foto akan diunduh ulang)\nBatal = simpan riwayat')) hist = {};
+      persist(); updateUI(); setStatus('Data direset.');
+    });
+    $('be').addEventListener('click', () => exportBackup());
+    $('bi').addEventListener('click', () => { if (!running) $('fi').click(); });
+    $('fi').addEventListener('change', async () => {
+      const file = $('fi').files[0];
+      $('fi').value = '';
+      if (!file || running) return;
+      try {
+        const data = parseImport(await file.text());
+        if (running) return;
+        const r = mergeImport(data);
+        // Excel/CSV tidak menyimpan riwayat foto
+        if (!data.hist && confirm('Apakah foto untuk data di file ini sudah pernah diunduh?\n\nOK = sudah (jangan unduh lagi)\nBatal = belum')) {
+          data.rows.forEach(x => {
+            const code = codeOf(x.url);
+            if (code && Number.isInteger(x.day)) histEntry(code, x.day).photo = true;
+          });
+        }
+        persist(); updateUI();
+        setStatus(`Import selesai: +${r.added} link.`);
+        log(`Import: ${r.added} baru, ${r.dup} duplikat dilewati${r.bad ? ', ' + r.bad + ' tidak valid' : ''}. Total ${rows.length}.`);
+      } catch (e) {
+        setStatus('Import gagal.');
+        log('✗ import: ' + e.message);
+      }
     });
 
     fillUI(); updateUI();
